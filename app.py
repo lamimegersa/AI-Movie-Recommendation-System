@@ -1,5 +1,7 @@
 """Streamlit web interface for the AI Movie Recommendation System."""
 
+import html
+from pathlib import Path
 import pandas as pd
 import streamlit as st
 
@@ -11,6 +13,11 @@ from src.catalog import (
 )
 from src.preprocessing import load_processed_movies
 from src.recommender import MovieRecommender
+from src.storage import (
+    DEFAULT_PREFS_PATH,
+    load_user_preferences,
+    save_user_preferences,
+)
 
 PAGE_SIZE = 18
 
@@ -19,6 +26,37 @@ st.set_page_config(
     page_icon="🎬",
     layout="wide",
 )
+
+
+def _inject_custom_styles() -> None:
+    """Apply lightweight, theme-friendly CSS styling for badges and cards."""
+    st.markdown(
+        """
+        <style>
+        .genre-pill {
+            display: inline-block;
+            padding: 0.15rem 0.55rem;
+            margin: 0.1rem 0.25rem 0.25rem 0;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 500;
+            background-color: rgba(120, 130, 160, 0.16);
+            border: 1px solid rgba(120, 130, 160, 0.28);
+        }
+        .match-badge {
+            display: inline-block;
+            padding: 0.15rem 0.6rem;
+            border-radius: 999px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            background-color: rgba(46, 160, 67, 0.16);
+            border: 1px solid rgba(46, 160, 67, 0.35);
+            margin-bottom: 0.35rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 @st.cache_data(show_spinner="Loading MovieLens catalog...")
@@ -33,8 +71,43 @@ def get_recommender(_movies_df: pd.DataFrame) -> MovieRecommender:
     return MovieRecommender(_movies_df)
 
 
+def _get_prefs_path() -> Path:
+    """Return the active JSON path for saving user preferences."""
+    return Path(st.session_state.get("prefs_path", DEFAULT_PREFS_PATH))
+
+
+def _persist_preferences() -> None:
+    """Save current favorites and ratings to disk, surfacing a warning on error."""
+    saved = save_user_preferences(
+        favorite_ids=st.session_state.get("favorite_ids", []),
+        user_ratings=st.session_state.get("user_ratings", {}),
+        filepath=_get_prefs_path(),
+    )
+    if not saved:
+        st.session_state["storage_warning"] = (
+            "Could not save your preferences to disk. Changes remain active for this session."
+        )
+    else:
+        st.session_state.pop("storage_warning", None)
+
+
 def _init_session_state(movies_df: pd.DataFrame) -> None:
-    """Initialize required session state keys safely."""
+    """Initialize session state and load persisted local preferences once."""
+    if "prefs_loaded" not in st.session_state:
+        valid_ids = set(movies_df["movieId"].astype(int).tolist())
+        favorites, ratings, had_error = load_user_preferences(
+            filepath=_get_prefs_path(),
+            valid_movie_ids=valid_ids,
+        )
+        st.session_state["favorite_ids"] = favorites
+        st.session_state["favorites_multiselect"] = list(favorites)
+        st.session_state["user_ratings"] = ratings
+        st.session_state["prefs_loaded"] = True
+        if had_error:
+            st.session_state["storage_warning"] = (
+                "Saved preferences file was unreadable and has been reset safely."
+            )
+
     if "browse_page" not in st.session_state:
         st.session_state["browse_page"] = 1
     if "selected_movie_id" not in st.session_state and not movies_df.empty:
@@ -50,7 +123,7 @@ def _init_session_state(movies_df: pd.DataFrame) -> None:
 
 
 def _toggle_favorite(movie_id: int) -> None:
-    """Add or remove a movieId from favorites and keep multiselect synced."""
+    """Add or remove a movieId from favorites, sync multiselect, and persist."""
     favorites = list(st.session_state.get("favorite_ids", []))
     if movie_id in favorites:
         favorites.remove(movie_id)
@@ -58,6 +131,7 @@ def _toggle_favorite(movie_id: int) -> None:
         favorites.append(movie_id)
     st.session_state["favorite_ids"] = favorites
     st.session_state["favorites_multiselect"] = list(favorites)
+    _persist_preferences()
 
 
 def _sync_favorites_from_multiselect() -> None:
@@ -65,10 +139,11 @@ def _sync_favorites_from_multiselect() -> None:
     st.session_state["favorite_ids"] = list(
         st.session_state.get("favorites_multiselect", [])
     )
+    _persist_preferences()
 
 
 def _save_star_rating(movie_id: int, widget_key: str) -> None:
-    """Save or clear a 1-5 star rating from st.feedback('stars')."""
+    """Save or clear a 1-5 star rating from st.feedback('stars') and persist."""
     selected_idx = st.session_state.get(widget_key)
     ratings = dict(st.session_state.get("user_ratings", {}))
     if selected_idx is None:
@@ -76,14 +151,40 @@ def _save_star_rating(movie_id: int, widget_key: str) -> None:
     else:
         ratings[movie_id] = int(selected_idx) + 1
     st.session_state["user_ratings"] = ratings
+    _persist_preferences()
 
 
 def _clear_rating(movie_id: int) -> None:
-    """Remove the user's personal rating for a movie."""
+    """Remove the user's personal rating for a movie and persist."""
     ratings = dict(st.session_state.get("user_ratings", {}))
     ratings.pop(movie_id, None)
     st.session_state["user_ratings"] = ratings
     st.session_state.pop(f"rating_stars_{movie_id}", None)
+    _persist_preferences()
+
+
+def _clear_all_favorites() -> None:
+    """Clear all saved favorites and persist."""
+    st.session_state["favorite_ids"] = []
+    st.session_state["favorites_multiselect"] = []
+    _persist_preferences()
+
+
+def _clear_all_ratings() -> None:
+    """Clear all saved user ratings and persist."""
+    for mid in list(st.session_state.get("user_ratings", {}).keys()):
+        st.session_state.pop(f"rating_stars_{mid}", None)
+    st.session_state["user_ratings"] = {}
+    _persist_preferences()
+
+
+def _reset_filters() -> None:
+    """Reset sidebar search and filter controls back to defaults."""
+    st.session_state["search_query_input"] = ""
+    st.session_state["genre_filter_input"] = []
+    st.session_state["min_rating_input"] = 0.0
+    st.session_state["sort_option_input"] = SORT_OPTIONS[0]
+    st.session_state["browse_page"] = 1
 
 
 def _format_year(year_value: object) -> str:
@@ -109,18 +210,31 @@ def _format_user_stars(stars: int) -> str:
     return f"{'★' * stars}{'☆' * (5 - stars)} ({stars}/5)"
 
 
+def _render_genre_pills(genres_str: str) -> None:
+    """Render movie genres as clean pill badges."""
+    if not genres_str:
+        st.caption("No genres listed")
+        return
+
+    pills = "".join(
+        f"<span class='genre-pill'>{html.escape(g.strip())}</span>"
+        for g in genres_str.split(",")
+        if g.strip()
+    )
+    st.markdown(pills, unsafe_allow_html=True)
+
+
 def _render_movie_card(row: pd.Series, key_prefix: str = "browse") -> None:
     """Render one responsive movie card inside a bordered container."""
     movie_id = int(row["movieId"])
     year_str = _format_year(row["year"])
-    genres_str = row["genres"] if row["genres"] else "No genres listed"
     rating_str = _format_rating(float(row["avg_rating"]), int(row["rating_count"]))
     is_fav = movie_id in st.session_state["favorite_ids"]
     user_rating = st.session_state["user_ratings"].get(movie_id)
 
     with st.container(border=True):
         st.subheader(f"{row['title']} ({year_str})")
-        st.caption(genres_str)
+        _render_genre_pills(str(row["genres"]))
         st.write(rating_str)
         if user_rating is not None:
             st.caption(f"Your rating: {_format_user_stars(user_rating)}")
@@ -180,8 +294,9 @@ def _render_recommendations_tab(
     favorite_ids = st.session_state["favorite_ids"]
     if not favorite_ids:
         st.info(
-            "Select at least one favorite movie above to generate personalized "
-            "content-based recommendations."
+            "No favorite movies selected yet. Choose at least one favorite movie "
+            "above or click **❤️ Favorite** on any movie card to see personalized "
+            "recommendations."
         )
         return
 
@@ -212,11 +327,12 @@ def _render_recommendations_tab(
                     st.markdown(
                         f"**#{rank}. {row['title']} ({_format_year(row['year'])})**"
                     )
-                    st.caption(
-                        row["genres"] if row["genres"] else "No genres listed"
+                    st.markdown(
+                        f"<span class='match-badge'>Similarity: {pct:.1f}% ({score:.4f})</span>",
+                        unsafe_allow_html=True,
                     )
-                    st.write(f"**Similarity Score:** {pct:.1f}% (`{score:.4f}`)")
                     st.progress(min(max(score, 0.0), 1.0))
+                    _render_genre_pills(str(row["genres"]))
                     st.write(
                         _format_rating(
                             float(row["avg_rating"]), int(row["rating_count"])
@@ -255,12 +371,13 @@ def _render_movie_details(
 ) -> None:
     """Render the Movie Details tab with favorite toggle and 1-5 star rating."""
     st.subheader("Movie Details & Rating")
-    if movies_df.empty:
+    if movies_df.empty or not sorted_ids:
         st.info("No movies are available to inspect.")
         return
 
     default_id = st.session_state.get("selected_movie_id", sorted_ids[0])
     if default_id not in labels:
+        st.warning("Previously selected movie was not found; showing the top movie.")
         default_id = sorted_ids[0]
 
     selected_id = st.selectbox(
@@ -271,7 +388,12 @@ def _render_movie_details(
     )
     st.session_state["selected_movie_id"] = selected_id
 
-    movie = movies_df.loc[movies_df["movieId"] == selected_id].iloc[0]
+    matches = movies_df.loc[movies_df["movieId"] == selected_id]
+    if matches.empty:
+        st.error("Selected movie could not be found in the catalog.")
+        return
+
+    movie = matches.iloc[0]
     is_fav = selected_id in st.session_state["favorite_ids"]
     user_rating = st.session_state["user_ratings"].get(selected_id)
 
@@ -280,8 +402,8 @@ def _render_movie_details(
         with left_col:
             st.markdown(f"### {movie['title']}")
             st.write(f"**Release Year:** {_format_year(movie['year'])}")
-            genres_text = movie["genres"] if movie["genres"] else "No genres listed"
-            st.write(f"**Genres:** {genres_text}")
+            st.write("**Genres:**")
+            _render_genre_pills(str(movie["genres"]))
             tags_text = movie["tags"] if movie["tags"] else "No community tags yet"
             st.write(f"**Community Tags:** {tags_text}")
 
@@ -326,13 +448,24 @@ def _render_movie_details(
 def _render_my_activity_tab(movies_df: pd.DataFrame) -> None:
     """Render the user's saved favorite movies and personal ratings."""
     st.subheader("My Favorites & Personal Ratings")
+    st.caption(
+        f"Your favorites and ratings are automatically saved locally to `{_get_prefs_path().name}`."
+    )
     fav_ids = st.session_state["favorite_ids"]
     user_ratings = st.session_state["user_ratings"]
 
     fav_col, rate_col = st.columns(2)
 
     with fav_col:
-        st.markdown(f"#### ❤️ Favorite Movies ({len(fav_ids)})")
+        header_l, header_r = st.columns([3, 1])
+        header_l.markdown(f"#### ❤️ Favorite Movies ({len(fav_ids)})")
+        if fav_ids:
+            header_r.button(
+                "Clear All",
+                key="clear_all_favs_btn",
+                on_click=_clear_all_favorites,
+                use_container_width=True,
+            )
         if not fav_ids:
             st.info("You have not added any favorite movies yet.")
         else:
@@ -341,7 +474,7 @@ def _render_my_activity_tab(movies_df: pd.DataFrame) -> None:
                 mid = int(row["movieId"])
                 with st.container(border=True):
                     st.write(f"**{row['title']} ({_format_year(row['year'])})**")
-                    st.caption(row["genres"] if row["genres"] else "No genres listed")
+                    _render_genre_pills(str(row["genres"]))
                     c1, c2 = st.columns(2)
                     with c1:
                         if st.button(
@@ -361,7 +494,15 @@ def _render_my_activity_tab(movies_df: pd.DataFrame) -> None:
                         )
 
     with rate_col:
-        st.markdown(f"#### ⭐ Rated Movies ({len(user_ratings)})")
+        r_header_l, r_header_r = st.columns([3, 1])
+        r_header_l.markdown(f"#### ⭐ Rated Movies ({len(user_ratings)})")
+        if user_ratings:
+            r_header_r.button(
+                "Clear All",
+                key="clear_all_ratings_btn",
+                on_click=_clear_all_ratings,
+                use_container_width=True,
+            )
         if not user_ratings:
             st.info("You have not rated any movies yet. Rate movies in Movie Details!")
         else:
@@ -386,11 +527,23 @@ def _render_my_activity_tab(movies_df: pd.DataFrame) -> None:
 
 
 def main() -> None:
-    movies_df = get_movies_data()
-    recommender = get_recommender(movies_df)
-    all_genres = extract_all_genres(movies_df)
+    _inject_custom_styles()
 
+    try:
+        movies_df = get_movies_data()
+        recommender = get_recommender(movies_df)
+    except Exception as exc:
+        st.error(
+            "Unable to load the MovieLens dataset or build the recommendation model. "
+            f"Please check your local `data/` folder or internet connection. ({exc})"
+        )
+        st.stop()
+
+    all_genres = extract_all_genres(movies_df)
     _init_session_state(movies_df)
+
+    if st.session_state.get("storage_warning"):
+        st.warning(st.session_state["storage_warning"])
 
     sorted_catalog = movies_df.sort_values(
         by=["rating_count", "title"],
@@ -412,11 +565,13 @@ def main() -> None:
         st.header("Filter & Search")
         search_query = st.text_input(
             "Search by title",
+            key="search_query_input",
             placeholder="e.g. Toy Story, Matrix, Inception",
         )
         selected_genres = st.multiselect(
             "Filter by genre",
             options=all_genres,
+            key="genre_filter_input",
             placeholder="Select one or more genres",
         )
         min_rating = st.slider(
@@ -425,12 +580,23 @@ def main() -> None:
             max_value=5.0,
             value=0.0,
             step=0.5,
+            key="min_rating_input",
         )
-        sort_option = st.selectbox("Sort movies by", options=list(SORT_OPTIONS))
+        sort_option = st.selectbox(
+            "Sort movies by",
+            options=list(SORT_OPTIONS),
+            key="sort_option_input",
+        )
         view_mode = st.radio(
             "Display layout",
             options=["Cards", "Table"],
             horizontal=True,
+        )
+        st.button(
+            "Reset Filters",
+            key="sidebar_reset_filters",
+            on_click=_reset_filters,
+            use_container_width=True,
         )
         st.divider()
         st.caption(
@@ -474,7 +640,15 @@ def main() -> None:
 
     with browse_tab:
         if filtered_df.empty:
-            st.warning("No movies match your current search and filter settings.")
+            st.warning(
+                "No movies match your current search and filter settings. "
+                "Try clearing your search text or removing a genre filter."
+            )
+            st.button(
+                "Reset All Filters",
+                key="empty_state_reset_filters",
+                on_click=_reset_filters,
+            )
         else:
             page_df, current_page, total_pages = paginate_movies(
                 filtered_df,

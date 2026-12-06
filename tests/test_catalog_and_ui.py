@@ -1,6 +1,7 @@
-"""Tests for Stage 4: Catalog filtering, pagination, and Streamlit UI part 1."""
+"""Tests for Stage 4-6: Catalog filtering, persistence, and Streamlit UI."""
 
 from pathlib import Path
+import tempfile
 import unittest
 import pandas as pd
 from streamlit.testing.v1 import AppTest
@@ -86,46 +87,84 @@ class TestCatalogHelpers(unittest.TestCase):
 
 
 class TestStreamlitApp(unittest.TestCase):
-    def test_app_renders_filters_favorites_recommendations_and_ratings(self) -> None:
-        at = AppTest.from_file(APP_PATH, default_timeout=30).run()
-        self.assertFalse(at.exception)
-        self.assertEqual(at.title[0].value, "🎬 AI Movie Recommendation System")
+    def test_app_renders_filters_favorites_recommendations_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prefs_file = str(Path(tmpdir) / "user_preferences.json")
 
-        # Filter via sidebar search input for "The Matrix"
-        at.sidebar.text_input[0].set_value("The Matrix").run()
-        self.assertFalse(at.exception)
-        self.assertGreaterEqual(int(at.metric[0].value.replace(",", "")), 1)
+            at = AppTest.from_file(APP_PATH, default_timeout=30)
+            at.session_state["prefs_path"] = prefs_file
+            at.run()
 
-        # Click View Details on the first card
-        view_buttons = [
-            btn for btn in at.button if btn.key and btn.key.startswith("browse_details_")
-        ]
-        self.assertTrue(view_buttons)
-        expected_id = int(view_buttons[0].key.split("browse_details_")[1])
-        view_buttons[0].click().run()
-        self.assertFalse(at.exception)
-        self.assertEqual(at.session_state["selected_movie_id"], expected_id)
+            self.assertFalse(at.exception)
+            self.assertEqual(at.title[0].value, "🎬 AI Movie Recommendation System")
 
-        # Favorite the movie from Browse Movies and verify recommendations appear
-        fav_buttons = [
-            btn for btn in at.button if btn.key and btn.key.startswith("browse_fav_")
-        ]
-        self.assertTrue(fav_buttons)
-        fav_movie_id = int(fav_buttons[0].key.split("browse_fav_")[1])
-        fav_buttons[0].click().run()
-        self.assertFalse(at.exception)
-        self.assertIn(fav_movie_id, at.session_state["favorite_ids"])
-        self.assertIn(fav_movie_id, at.session_state["favorites_multiselect"])
-        self.assertEqual(at.metric[2].value, "1")
-        # Similarity progress bars should render for recommendations (default top_n=6)
-        self.assertEqual(len(at.progress), 6)
+            # Filter via sidebar search input for "The Matrix"
+            at.sidebar.text_input[0].set_value("The Matrix").run()
+            self.assertFalse(at.exception)
+            self.assertGreaterEqual(int(at.metric[0].value.replace(",", "")), 1)
 
-        # Rate the selected movie 5 stars (feedback index 4 -> 5 stars)
-        self.assertTrue(at.feedback)
-        at.feedback[0].set_value(4).run()
-        self.assertFalse(at.exception)
-        self.assertEqual(at.session_state["user_ratings"][expected_id], 5)
-        self.assertEqual(at.metric[3].value, "1")
+            # Click View Details on the first card
+            view_buttons = [
+                btn for btn in at.button if btn.key and btn.key.startswith("browse_details_")
+            ]
+            self.assertTrue(view_buttons)
+            expected_id = int(view_buttons[0].key.split("browse_details_")[1])
+            view_buttons[0].click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.session_state["selected_movie_id"], expected_id)
+
+            # Favorite the movie and verify recommendations appear
+            fav_buttons = [
+                btn for btn in at.button if btn.key and btn.key.startswith("browse_fav_")
+            ]
+            self.assertTrue(fav_buttons)
+            fav_movie_id = int(fav_buttons[0].key.split("browse_fav_")[1])
+            fav_buttons[0].click().run()
+            self.assertFalse(at.exception)
+            self.assertIn(fav_movie_id, at.session_state["favorite_ids"])
+            self.assertIn(fav_movie_id, at.session_state["favorites_multiselect"])
+            self.assertEqual(at.metric[2].value, "1")
+            self.assertEqual(len(at.progress), 6)
+
+            # Rate the selected movie 5 stars (feedback index 4 -> 5 stars)
+            self.assertTrue(at.feedback)
+            at.feedback[0].set_value(4).run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.session_state["user_ratings"][expected_id], 5)
+            self.assertEqual(at.metric[3].value, "1")
+
+            # Start a brand new session pointing to the same file to verify persistence
+            reloaded = AppTest.from_file(APP_PATH, default_timeout=30)
+            reloaded.session_state["prefs_path"] = prefs_file
+            reloaded.run()
+            self.assertFalse(reloaded.exception)
+            self.assertIn(fav_movie_id, reloaded.session_state["favorite_ids"])
+            self.assertEqual(reloaded.session_state["user_ratings"][expected_id], 5)
+
+    def test_empty_search_reset_and_missing_movie_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prefs_file = str(Path(tmpdir) / "user_preferences.json")
+
+            at = AppTest.from_file(APP_PATH, default_timeout=30)
+            at.session_state["prefs_path"] = prefs_file
+            at.session_state["selected_movie_id"] = 99999999
+            at.run()
+            self.assertFalse(at.exception)
+            # Stale selected_movie_id safely falls back to a valid movieId
+            self.assertNotEqual(at.session_state["selected_movie_id"], 99999999)
+
+            # Search with no matching results and reset via empty-state button
+            at.sidebar.text_input[0].set_value("zzzznonexistentmoviezzzz").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.metric[0].value, "0")
+
+            reset_buttons = [
+                btn for btn in at.button if btn.key == "empty_state_reset_filters"
+            ]
+            self.assertEqual(len(reset_buttons), 1)
+            reset_buttons[0].click().run()
+            self.assertFalse(at.exception)
+            self.assertGreater(int(at.metric[0].value.replace(",", "")), 9000)
 
 
 if __name__ == "__main__":

@@ -85,8 +85,8 @@ class TestCatalogHelpers(unittest.TestCase):
         self.assertEqual((len(page_2), current, total), (1, 2, 2))
 
 
-class TestStreamlitAppPart1(unittest.TestCase):
-    def test_app_renders_and_filters_without_errors(self) -> None:
+class TestStreamlitApp(unittest.TestCase):
+    def test_app_renders_filters_favorites_recommendations_and_ratings(self) -> None:
         at = AppTest.from_file(APP_PATH, default_timeout=30).run()
         self.assertFalse(at.exception)
         self.assertEqual(at.title[0].value, "🎬 AI Movie Recommendation System")
@@ -96,15 +96,36 @@ class TestStreamlitAppPart1(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertGreaterEqual(int(at.metric[0].value.replace(",", "")), 1)
 
-        # Also verify clicking a View Details button updates selected_movie_id
+        # Click View Details on the first card
         view_buttons = [
-            btn for btn in at.button if btn.key and btn.key.startswith("view_details_")
+            btn for btn in at.button if btn.key and btn.key.startswith("browse_details_")
         ]
         self.assertTrue(view_buttons)
-        expected_id = int(view_buttons[0].key.split("view_details_")[1])
+        expected_id = int(view_buttons[0].key.split("browse_details_")[1])
         view_buttons[0].click().run()
         self.assertFalse(at.exception)
         self.assertEqual(at.session_state["selected_movie_id"], expected_id)
+
+        # Favorite the movie from Browse Movies and verify recommendations appear
+        fav_buttons = [
+            btn for btn in at.button if btn.key and btn.key.startswith("browse_fav_")
+        ]
+        self.assertTrue(fav_buttons)
+        fav_movie_id = int(fav_buttons[0].key.split("browse_fav_")[1])
+        fav_buttons[0].click().run()
+        self.assertFalse(at.exception)
+        self.assertIn(fav_movie_id, at.session_state["favorite_ids"])
+        self.assertIn(fav_movie_id, at.session_state["favorites_multiselect"])
+        self.assertEqual(at.metric[2].value, "1")
+        # Similarity progress bars should render for recommendations (default top_n=6)
+        self.assertEqual(len(at.progress), 6)
+
+        # Rate the selected movie 5 stars (feedback index 4 -> 5 stars)
+        self.assertTrue(at.feedback)
+        at.feedback[0].set_value(4).run()
+        self.assertFalse(at.exception)
+        self.assertEqual(at.session_state["user_ratings"][expected_id], 5)
+        self.assertEqual(at.metric[3].value, "1")
 
 
 if __name__ == "__main__":
